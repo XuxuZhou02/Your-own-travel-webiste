@@ -356,20 +356,29 @@ export type ConfirmResult =
 export function confirmTicket(s: State, ticketId: string, fields: Partial<Ticket>): ConfirmResult {
   const ticket = s.tickets.find((t) => t.id === ticketId)!;
   Object.assign(ticket, fields, { status: "confirmed" });
-  if (!ticket.itemId) return { kind: "no-item" };
-  const item = s.items.find((i) => i.id === ticket.itemId);
-  if (!item) return { kind: "no-item" };
+  if (!ticket.itemId || !s.items.some((i) => i.id === ticket.itemId)) return { kind: "no-item" };
   if (ticket.time === undefined) return { kind: "no-time" };
+  const proposal = previewTicket(s, ticket)!;
+  if (proposal.conflicts.length) return { kind: "conflict", proposal };
+  applyProposal(s, ticket.tripId, proposal, "ticket");
+  return { kind: "applied", proposal };
+}
 
+/**
+ * What confirming a ticket would do to the day, without changing anything,
+ * so the user sees every affected item before deciding (design principle
+ * 2). Null when the ticket has no matched item or no time yet.
+ */
+export function previewTicket(s: State, ticket: Pick<Ticket, "tripId" | "itemId" | "date" | "time">): Proposal | null {
+  if (!ticket.itemId || ticket.time === undefined) return null;
+  const item = s.items.find((i) => i.id === ticket.itemId);
+  if (!item) return null;
   let day = dayItems(s, ticket.tripId, item.date);
   if (ticket.date && ticket.date !== item.date) {
     // The ticket is for another day: move the item there first.
     day = [...dayItems(s, ticket.tripId, ticket.date), { ...item, date: ticket.date }];
   }
-  const proposal = proposeAnchor(day, item.id, ticket.time);
-  if (proposal.conflicts.length) return { kind: "conflict", proposal };
-  applyProposal(s, ticket.tripId, proposal, "ticket");
-  return { kind: "applied", proposal };
+  return proposeAnchor(day, item.id, ticket.time);
 }
 
 export function applyProposal(s: State, tripId: string, proposal: Proposal, reason: ChangeReason): ChangeLogEntry {

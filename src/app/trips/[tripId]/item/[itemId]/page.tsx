@@ -229,7 +229,7 @@ export default function ItemDetail() {
         <div className="stack" style={{ gap: 6, marginTop: 8 }}>
           {tickets.length === 0 && <p className="muted small">{t("nothingYet")}</p>}
           {tickets.map((x) => (
-            <Link key={x.id} href={`/trips/${tripId}/tickets#${x.id}`} className="row small" style={{ textDecoration: "none" }}>
+            <Link key={x.id} href={`/trips/${tripId}/tickets?open=${x.id}`} className="row small" style={{ textDecoration: "none" }}>
               🎟 <span className="grow">{x.name}{x.time !== undefined ? ` · ${formatTime(x.time)}` : ""} · {x.headcount ?? ""}</span>
               <span className={`chip ${x.status === "confirmed" ? "ok" : "warn"}`}>{t(x.status)}</span>
             </Link>

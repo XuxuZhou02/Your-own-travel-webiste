@@ -6,24 +6,75 @@ import { FileImage, Sheet, UserName } from "@/components/ui";
 import { getAI } from "@/lib/ai";
 import { putFile } from "@/lib/files";
 import { proposeAnchor, type Proposal } from "@/lib/schedule";
-import { addTicket, applyProposal, confirmTicket, dayItems, matchTicket, movableConflictIds, resolveByMoving, tripDays, uid } from "@/lib/state";
+import {
+  addTicket,
+  applyProposal,
+  confirmTicket,
+  dayItems,
+  matchTicket,
+  movableConflictIds,
+  previewTicket,
+  resolveByMoving,
+  tripDays,
+  uid,
+  undoChange,
+} from "@/lib/state";
 import { useStore } from "@/lib/store";
 import { formatDate, formatTime, parseTime } from "@/lib/time";
-import type { ChangeLogEntry, Ticket } from "@/lib/types";
+import { clockIn, tripPhase } from "@/lib/today";
+import type { ChangeLogEntry, Lang, Ticket } from "@/lib/types";
+
+interface Notice {
+  text: string;
+  /** One line per moved item, e.g. "Café: 12:30 → 13:30". */
+  lines?: string[];
+  /** The change log entry to undo, shown as an Undo button right away. */
+  entryId?: string;
+}
+
+/** "Louvre Museum: 09:00 → 10:00" for every item a proposal moves. */
+function changeLines(proposal: Proposal): string[] {
+  const title = (id: string) => proposal.items.find((i) => i.id === id)?.title ?? "";
+  return proposal.changes.map((c) => `${title(c.id)}: ${formatTime(c.from)} → ${formatTime(c.to)}`);
+}
 
 export default function TicketsPage() {
   const { tripId } = useParams<{ tripId: string }>();
   const { state, act, t, tr } = useStore();
+  const trip = state.trips.find((x) => x.id === tripId)!;
+  const zh = state.lang === "zh";
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<Ticket | null>(null);
   const [conflict, setConflict] = useState<{ ticketId: string; proposal: Proposal } | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
 
   const tickets = state.tickets.filter((x) => x.tripId === tripId);
   const pending = tickets.filter((x) => x.status === "pending");
+  const clock = clockIn(trip.timeZone);
+  const onTrip = tripPhase(trip, clock.date) === "during";
+  // During the trip, today's tickets come first, then the coming days, then
+  // the ones already used. Before the trip they simply follow the dates.
+  const rank = (x: Ticket) => (!onTrip || !x.date ? 1 : x.date === clock.date ? 0 : x.date > clock.date ? 1 : 2);
   const confirmed = tickets
     .filter((x) => x.status === "confirmed")
-    .sort((a, b) => (a.date ?? "9").localeCompare(b.date ?? "9") || (a.time ?? 0) - (b.time ?? 0));
+    .sort((a, b) => rank(a) - rank(b) || (a.date ?? "9").localeCompare(b.date ?? "9") || (a.time ?? 0) - (b.time ?? 0));
+
+  // Arriving from an itinerary item ("Open ticket") opens that ticket directly.
+  // Read from the URL after mount so the page can still be prerendered.
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("open");
+    const target = id ? state.tickets.find((x) => x.id === id) : undefined;
+    if (target) setOpen(target);
+    // Only on arrival, not on every state change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Plain confirmations fade out; ones that can be undone stay a little longer.
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), notice.entryId ? 20000 : 6000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   const upload = async (files: FileList | null) => {
     if (!files?.length) return;
@@ -52,56 +103,84 @@ export default function TicketsPage() {
   };
 
   const confirm = (ticket: Ticket) => {
-    const { result, summary } = act((s) => {
+    const { result, entry } = act((s) => {
       const r = confirmTicket(s, ticket.id, ticket);
-      return { result: r, summary: s.changeLog[0]?.summary };
+      return { result: r, entry: r.kind === "applied" ? s.changeLog[0] : undefined };
     });
     if (result.kind === "conflict") setConflict({ ticketId: ticket.id, proposal: result.proposal });
     else if (result.kind === "applied") {
-      setMessage(result.proposal.changes.length && summary ? tr(summary) : t("ticketMatched"));
-    } else setMessage(state.lang === "zh" ? "已确认。还没有对应的行程项目，所以行程没有变化。" : "Confirmed. It isn't matched to an itinerary item, so the plan didn't change.");
+      setNotice(
+        result.proposal.changes.length && entry
+          ? { text: tr(entry.summary), lines: changeLines(result.proposal), entryId: entry.id }
+          : { text: t("ticketMatched") },
+      );
+    } else
+      setNotice({
+        text: zh ? "已确认。还没有对应的行程项目，所以行程没有变化。" : "Confirmed. It isn't matched to an itinerary item, so the plan didn't change.",
+      });
+  };
+
+  const undo = (entryId: string) => {
+    act((s) => undoChange(s, entryId));
+    setNotice({ text: zh ? "行程已恢复原样，门票仍然保存着。" : "The plan is back to how it was. The ticket is still saved." });
   };
 
   return (
     <main className="page stack">
       <h1>{t("tickets")}</h1>
 
-      <label className="btn btn-primary btn-block">
-        ⬆ {busy ? "…" : t("uploadTickets")}
-        <input type="file" accept="application/pdf,image/*" multiple hidden onChange={(e) => upload(e.target.files)} />
-      </label>
-
-      {message && <AppliedBanner text={message} onDone={() => setMessage(null)} />}
-
-      {pending.length > 0 && (
-        <section className="stack">
-          <h2>{t("pending")} · {pending.length}</h2>
-          <p className="small muted">{t("pendingHint")}</p>
-          {pending.map((x) => (
-            <PendingTicket key={x.id} ticket={x} onConfirm={confirm} onOpen={() => setOpen(x)} />
-          ))}
-        </section>
-      )}
+      {notice && <AppliedBanner notice={notice} lang={state.lang} onUndo={undo} />}
 
       <section className="stack">
-        <h2>{t("confirmed")} · {confirmed.length}</h2>
-        {tickets.length === 0 && <p className="muted center" style={{ padding: 20 }}>{t("emptyTickets")}</p>}
+        <h2>
+          {onTrip ? (zh ? "今天先看这里" : "Ready to scan") : zh ? "已保存的票" : "Your tickets"} · {confirmed.length}
+        </h2>
+        {confirmed.length === 0 && (
+          <p className="muted center" style={{ padding: 20 }}>
+            {tickets.length === 0 ? t("emptyTickets") : zh ? "还没有确认过的票，先核对下面待确认的。" : "No confirmed tickets yet. Check the pending ones below."}
+          </p>
+        )}
         {confirmed.map((x) => {
           const item = state.items.find((i) => i.id === x.itemId);
+          const today = onTrip && x.date === clock.date;
           return (
-            <button key={x.id} id={x.id} className="card stack" style={{ textAlign: "left", alignItems: "stretch", gap: 4 }} onClick={() => setOpen(x)}>
+            <button
+              key={x.id}
+              id={x.id}
+              className="card stack"
+              style={{ textAlign: "left", alignItems: "stretch", gap: 4, borderColor: today ? "var(--accent)" : undefined }}
+              onClick={() => setOpen(x)}
+            >
               <div className="spread">
                 <h3>🎟 {x.name}</h3>
-                <span className={`chip ${item ? "ok" : "warn"}`}>{item ? "✓" : t("unmatched")}</span>
+                {today && <span className="chip accent">{zh ? "今天" : "Today"}</span>}
               </div>
               <span className="small muted">
                 {x.date ? formatDate(x.date, state.lang) : "—"} · {x.time !== undefined ? formatTime(x.time) : "—"}
                 {x.endTime !== undefined ? `–${formatTime(x.endTime)}` : ""} · {x.headcount ?? ""}
               </span>
-              {item && <span className="tiny muted">→ {item.title}</span>}
+              <div className="row wrap">
+                <OfflineChip ticket={x} lang={state.lang} />
+                {item ? <span className="tiny muted">→ {item.title}</span> : <span className="chip warn">{t("unmatched")}</span>}
+              </div>
             </button>
           );
         })}
+      </section>
+
+      <section className="stack">
+        <h2>
+          {zh ? "添加和核对" : "Add or check tickets"}
+          {pending.length > 0 ? ` · ${t("pending")} ${pending.length}` : ""}
+        </h2>
+        {pending.length > 0 && <p className="small muted">{t("pendingHint")}</p>}
+        {pending.map((x) => (
+          <PendingTicket key={x.id} ticket={x} onConfirm={confirm} onOpen={() => setOpen(x)} />
+        ))}
+        <label className="btn btn-block">
+          ⬆ {busy ? "…" : t("uploadTickets")}
+          <input type="file" accept="application/pdf,image/*" multiple hidden onChange={(e) => upload(e.target.files)} />
+        </label>
       </section>
 
       {open && <TicketViewer ticket={open} onClose={() => setOpen(null)} />}
@@ -112,7 +191,7 @@ export default function TicketsPage() {
           proposal={conflict.proposal}
           onClose={(msg) => {
             setConflict(null);
-            if (msg) setMessage(msg);
+            if (msg) setNotice({ text: msg });
           }}
         />
       )}
@@ -120,12 +199,37 @@ export default function TicketsPage() {
   );
 }
 
-function AppliedBanner({ text, onDone }: { text: string; onDone: () => void }) {
-  useEffect(() => {
-    const timer = setTimeout(onDone, 6000);
-    return () => clearTimeout(timer);
-  }, [text, onDone]);
-  return <div className="banner ok small">{text}</div>;
+/**
+ * Whether the ticket file is stored on this device, kept separate from
+ * "confirmed" (which only means the reading was checked). Demo tickets have
+ * no file, so they say so instead of implying they work offline.
+ */
+function OfflineChip({ ticket, lang }: { ticket: Ticket; lang: Lang }) {
+  const zh = lang === "zh";
+  return ticket.fileId ? (
+    <span className="chip ok">📥 {zh ? "已存到本机，离线可开" : "Saved on this device"}</span>
+  ) : (
+    <span className="chip">{zh ? "没有附件，未离线保存" : "No file, not saved offline"}</span>
+  );
+}
+
+function AppliedBanner({ notice, lang, onUndo }: { notice: Notice; lang: Lang; onUndo: (entryId: string) => void }) {
+  return (
+    <div className="banner ok small stack" style={{ gap: 4 }} role="status">
+      <span>{notice.text}</span>
+      {notice.lines?.map((l) => (
+        <span key={l}>· {l}</span>
+      ))}
+      {notice.entryId && (
+        <div className="row">
+          <span className="grow" />
+          <button className="btn-small" onClick={() => onUndo(notice.entryId!)}>
+            ↺ {lang === "zh" ? "撤销这次调整" : "Undo this change"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function PendingTicket({ ticket, onConfirm, onOpen }: { ticket: Ticket; onConfirm: (t: Ticket) => void; onOpen: () => void }) {
@@ -135,6 +239,8 @@ function PendingTicket({ ticket, onConfirm, onOpen }: { ticket: Ticket; onConfir
   // The date is ambiguous or unknown until the user picks it, so it is always shown for confirmation.
   const items = f.date ? dayItems(state, ticket.tripId, f.date).filter((i) => i.kind === "activity") : [];
   const suggested = matchTicket(state, f);
+  // What confirming would do to the day, recomputed as the user edits the reading.
+  const preview = previewTicket(state, { tripId: ticket.tripId, itemId: f.itemId, date: f.date, time: f.time });
 
   useEffect(() => {
     if (!f.itemId && suggested) setF((prev) => ({ ...prev, itemId: suggested }));
@@ -191,17 +297,55 @@ function PendingTicket({ ticket, onConfirm, onOpen }: { ticket: Ticket; onConfir
           ))}
         </select>
       </label>
-      {f.itemId && f.time !== undefined && (() => {
-        const item = state.items.find((i) => i.id === f.itemId);
-        return item && item.start !== f.time ? (
-          <p className="banner small">
-            {state.lang === "zh"
-              ? `计划是 ${formatTime(item.start)}，票上是 ${formatTime(f.time)}。确认后会以票为准调整当天行程。`
-              : `The plan says ${formatTime(item.start)} and the ticket says ${formatTime(f.time)}. Confirming moves the day to match the ticket.`}
-          </p>
-        ) : null;
-      })()}
-      <button className="btn-ok" disabled={!f.name.trim()} onClick={() => onConfirm(f)}>✓ {t("confirm")}</button>
+      <ImpactPreview preview={preview} lang={state.lang} />
+      <button className="btn-ok" disabled={!f.name.trim()} onClick={() => onConfirm(f)}>
+        ✓ {confirmLabel(preview, state.lang, t("confirm"))}
+      </button>
+    </div>
+  );
+}
+
+/** Button text that says what will happen, e.g. "Confirm ticket and move 3 items". */
+function confirmLabel(preview: Proposal | null, lang: Lang, plain: string): string {
+  const zh = lang === "zh";
+  if (preview?.conflicts.length) return zh ? "确认门票并处理冲突" : "Confirm ticket and resolve the conflict";
+  const n = preview?.changes.length ?? 0;
+  if (!n) return plain;
+  return zh ? `确认门票并调整 ${n} 项` : `Confirm ticket and move ${n} item${n > 1 ? "s" : ""}`;
+}
+
+/**
+ * Shows every item the ticket would move, and any conflict, before the user
+ * confirms. Nothing changes until they do (design principle 2).
+ */
+function ImpactPreview({ preview, lang }: { preview: Proposal | null; lang: Lang }) {
+  const zh = lang === "zh";
+  if (!preview) return null;
+  const title = (id?: string) => preview.items.find((i) => i.id === id)?.title ?? "";
+  if (!preview.changes.length && !preview.conflicts.length) {
+    return <p className="small muted">{zh ? "票上的时间和计划一致，确认后行程不会变。" : "The ticket matches the plan, so nothing will move."}</p>;
+  }
+  return (
+    <div className="banner small stack" style={{ gap: 4 }}>
+      <b>{zh ? "确认后，这一天会这样变：" : "Confirming will change the day like this:"}</b>
+      {preview.changes.map((c) => (
+        <span key={c.id}>
+          {c.id === preview.anchorId ? "🎟 " : "· "}
+          {title(c.id)}: {formatTime(c.from)} → <b>{formatTime(c.to)}</b>
+        </span>
+      ))}
+      {preview.conflicts.map((c, k) => (
+        <span key={k} style={{ color: "var(--danger)" }}>
+          ⚠{" "}
+          {c.type === "overlap-fixed"
+            ? zh
+              ? `${title(c.itemId)} 会和已锁定的 ${title(c.withItemId)} 重叠，确认后让你选择怎么处理`
+              : `${title(c.itemId)} would overlap the locked ${title(c.withItemId)}; you'll choose what to do next`
+            : zh
+              ? `${title(c.itemId)} 会超出当天时间，确认后让你选择怎么处理`
+              : `${title(c.itemId)} would fall outside the day; you'll choose what to do next`}
+        </span>
+      ))}
     </div>
   );
 }

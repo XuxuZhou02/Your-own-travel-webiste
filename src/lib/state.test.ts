@@ -9,6 +9,7 @@ import {
   deleteItem,
   fileQuickNote,
   movableConflictIds,
+  previewTicket,
   resolveByMoving,
   schedulePlace,
   undoChange,
@@ -42,6 +43,29 @@ describe("ticket-driven changes on the demo trip", () => {
     undoChange(s, s.changeLog[0].id);
     expect(times(s, "2027-04-13")).toEqual(before);
     expect(s.changeLog[0].undone).toBe(true);
+  });
+
+  it("previews every affected item before confirming, without changing anything", () => {
+    const s = demoState();
+    const before = JSON.stringify(s);
+    const ticket = s.tickets.find((x) => x.id === "t-louvre")!;
+    const preview = previewTicket(s, { ...ticket, itemId: "i3" })!;
+    expect(JSON.stringify(s)).toBe(before);
+    expect(preview.conflicts).toEqual([]);
+    expect(preview.changes.map((c) => `${c.id} ${formatTime(c.from)}→${formatTime(c.to)}`)).toEqual([
+      "i3 09:00→10:00",
+      "i4 12:30→13:30",
+      "i5 14:00→15:00",
+    ]);
+    // Confirming applies exactly what was previewed.
+    const result = confirmTicket(s, ticket.id, { itemId: "i3" });
+    expect(result.kind === "applied" && result.proposal.changes).toEqual(preview.changes);
+  });
+
+  it("has nothing to preview until the ticket has an item and a time", () => {
+    const s = demoState();
+    expect(previewTicket(s, { tripId: TRIP, itemId: undefined, time: t("10:00") })).toBeNull();
+    expect(previewTicket(s, { tripId: TRIP, itemId: "i3", time: undefined })).toBeNull();
   });
 
   it("returns a conflict instead of moving the fixed Eiffel Tower", () => {

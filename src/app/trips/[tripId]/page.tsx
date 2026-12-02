@@ -9,6 +9,7 @@ import { nearbyPlaces } from "@/lib/geo";
 import { checkIn, commit, dayItems, regenerateSkeleton, tripDays, uid, undoChange } from "@/lib/state";
 import { useStore } from "@/lib/store";
 import { formatDate, formatTime, parseTime } from "@/lib/time";
+import { clockIn, focusDay, nowAndNext, tripPhase } from "@/lib/today";
 import type { ItineraryItem } from "@/lib/types";
 
 export default function ItineraryPage() {
@@ -24,6 +25,20 @@ export default function ItineraryPage() {
   const members = state.members.filter((m) => m.tripId === tripId);
   const pool = state.places.filter((p) => p.tripId === tripId);
   const hasDrafts = state.items.some((i) => i.tripId === tripId && i.aiGenerated);
+  const zh = state.lang === "zh";
+
+  // The same itinerary, shown for where the group is in the trip: a plan to
+  // arrange before it, "now / next / ticket" during it. The phase is
+  // suggested from the date and can be switched by hand.
+  const days = tripDays(trip);
+  const clock = clockIn(trip.timeZone);
+  const phase = tripPhase(trip, clock.date);
+  const [chosenView, setChosenView] = useState<"plan" | "trip" | null>(null);
+  const view = chosenView ?? (phase === "during" ? "trip" : "plan");
+  const [pickedDay, setPickedDay] = useState<string | null>(null);
+  const [showAllDays, setShowAllDays] = useState(false);
+  const focus = pickedDay ?? focusDay(days, state.items.filter((i) => i.tripId === tripId), clock.date);
+  const shownDays = view === "trip" && !showAllDays ? [focus] : days;
 
   const swap = (a: ItineraryItem, b: ItineraryItem) => {
     if (a.fixed || b.fixed) return;
@@ -60,6 +75,42 @@ export default function ItineraryPage() {
           </span>
         </div>
       </div>
+
+      <div className="chips" role="group" aria-label={zh ? "显示方式" : "View"}>
+        <button className={`chip${view === "plan" ? " on" : ""}`} aria-pressed={view === "plan"} onClick={() => setChosenView("plan")}>
+          🗓 {zh ? "规划" : "Plan"}
+        </button>
+        <button className={`chip${view === "trip" ? " on" : ""}`} aria-pressed={view === "trip"} onClick={() => setChosenView("trip")}>
+          📍 {zh ? "旅途中" : "On the trip"}
+        </button>
+      </div>
+
+      {phase === "after" && (
+        <Link href={`/trips/${tripId}/album`} className="banner ok small" style={{ textDecoration: "none" }}>
+          {zh ? "这趟旅行已经结束。去相册看看回顾 →" : "This trip is over. See the look back in the album →"}
+        </Link>
+      )}
+
+      {view === "trip" && (
+        <>
+          <div className="chips" role="group" aria-label={zh ? "选择日期" : "Choose a day"}>
+            {days.map((d, k) => (
+              <button
+                key={d}
+                className={`chip${d === focus ? " on" : ""}`}
+                aria-pressed={d === focus}
+                onClick={() => {
+                  setPickedDay(d);
+                  setShowAllDays(false);
+                }}
+              >
+                {d === clock.date ? (zh ? "今天" : "Today") : zh ? `第 ${k + 1} 天` : `Day ${k + 1}`}
+              </button>
+            ))}
+          </div>
+          <TodayCard tripId={tripId} date={focus} dayIndex={days.indexOf(focus)} minutes={focus === clock.date ? clock.minutes : null} />
+        </>
+      )}
 
       {proposals.length > 0 && (
         <div className="banner ai stack" style={{ gap: 6 }}>
@@ -99,7 +150,7 @@ export default function ItineraryPage() {
         </details>
       )}
 
-      {hasDrafts && (
+      {hasDrafts && view === "plan" && (
         <div className="spread small muted">
           <span>✦ {state.lang === "zh" ? "带 AI 标签的是草稿，改过之后标签会消失。" : "Items tagged AI are drafts; the tag goes away once you edit them."}</span>
           <button
@@ -111,7 +162,8 @@ export default function ItineraryPage() {
         </div>
       )}
 
-      {tripDays(trip).map((date, dayIndex) => {
+      {shownDays.map((date) => {
+        const dayIndex = days.indexOf(date);
         const items = dayItems(state, tripId, date);
         return (
           <section key={date} className="stack" style={{ gap: 8 }}>
@@ -149,7 +201,7 @@ export default function ItineraryPage() {
                           <h3 className="grow">{item.checkedIn ? "✓ " : ""}{item.title}</h3>
                         </div>
                         <div className="row wrap">
-                          {item.aiGenerated && <AiChip />}
+                          {item.aiGenerated && view === "plan" && <AiChip />}
                           {item.fixed && <span className="chip accent">🔒 {item.fixedReason === "ticket" ? t("byTicket") : t("locked")}</span>}
                           {item.originalStart !== undefined && item.originalStart !== item.start && (
                             <span className="chip warn">
@@ -161,16 +213,20 @@ export default function ItineraryPage() {
                         </div>
                         {item.kind === "activity" && (
                           <div className="row">
-                            <button
-                              className={`btn-small${item.checkedIn ? " btn-ok" : ""}`}
-                              onClick={(e) => {
-                                e.preventDefault();
-                                act((s) => checkIn(s, item.id, !item.checkedIn));
-                              }}
-                            >
-                              {item.checkedIn ? `✓ ${t("checkedIn")}` : `📍 ${t("imHere")}`}
-                            </button>
-                            <PhotoButton tripId={tripId} itemId={item.id} />
+                            {view === "trip" && (
+                              <>
+                                <button
+                                  className={`btn-small${item.checkedIn ? " btn-ok" : ""}`}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    act((s) => checkIn(s, item.id, !item.checkedIn));
+                                  }}
+                                >
+                                  {item.checkedIn ? `✓ ${t("checkedIn")}` : `📍 ${t("imHere")}`}
+                                </button>
+                                <PhotoButton tripId={tripId} itemId={item.id} />
+                              </>
+                            )}
                             <span className="grow" />
                             {canMoveUp && (
                               <button
@@ -200,6 +256,12 @@ export default function ItineraryPage() {
           </section>
         );
       })}
+
+      {view === "trip" && (
+        <button className="btn-ghost" onClick={() => setShowAllDays(!showAllDays)}>
+          {showAllDays ? (zh ? "只看这一天" : "Show only this day") : zh ? `展开全部 ${days.length} 天` : `Show all ${days.length} days`}
+        </button>
+      )}
 
       {showLog && (
         <Sheet onClose={() => setShowLog(false)}>
@@ -289,5 +351,89 @@ function AddItemSheet({ tripId, date, onClose }: { tripId: string; date: string;
         </div>
       </div>
     </Sheet>
+  );
+}
+
+/**
+ * The first thing to see on the trip: what's happening now, where to go next,
+ * and the ticket for it, one tap away (design principle 4).
+ */
+function TodayCard({ tripId, date, dayIndex, minutes }: { tripId: string; date: string; dayIndex: number; minutes: number | null }) {
+  const { state, act, t } = useStore();
+  const zh = state.lang === "zh";
+  const items = dayItems(state, tripId, date);
+  const { now, next, then } = nowAndNext(items, minutes);
+  const activities = items.filter((i) => i.kind === "activity");
+  const done = activities.filter((i) => i.checkedIn).length;
+  const isToday = minutes !== null;
+  // Every ticket for this day stays one tap away, not only the next stop's.
+  const shownIds = new Set([now?.id, next?.id]);
+  const otherTickets = state.tickets
+    .filter((x) => x.status === "confirmed" && items.some((i) => i.id === x.itemId && !shownIds.has(i.id)))
+    .sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+
+  const stop = (label: string, item: ItineraryItem, main: boolean) => {
+    const ticket = state.tickets.find((x) => x.itemId === item.id && x.status === "confirmed");
+    return (
+      <div className="stack" style={{ gap: 6 }}>
+        <span className="tiny muted">{label}</span>
+        <Link href={`/trips/${tripId}/item/${item.id}`} style={{ textDecoration: "none", color: "inherit" }}>
+          <span className="small muted">
+            {formatTime(item.start)}–{formatTime(item.start + item.duration)}
+          </span>
+          <h2 style={{ margin: 0, fontSize: main ? undefined : "1.05rem" }}>{item.title}</h2>
+        </Link>
+        <div className="row wrap">
+          {ticket && (
+            <Link href={`/trips/${tripId}/tickets?open=${ticket.id}`} className="btn btn-small btn-primary">
+              🎟 {zh ? "打开门票" : "Open ticket"}
+            </Link>
+          )}
+          {item.kind === "activity" && (
+            <button className={`btn-small${item.checkedIn ? " btn-ok" : ""}`} onClick={() => act((s) => checkIn(s, item.id, !item.checkedIn))}>
+              {item.checkedIn ? `✓ ${t("checkedIn")}` : `📍 ${t("imHere")}`}
+            </button>
+          )}
+          {item.kind === "activity" && <PhotoButton tripId={tripId} itemId={item.id} />}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section className="card stack" style={{ gap: 12, borderColor: "var(--accent)" }} aria-label={zh ? "现在和下一站" : "Now and next"}>
+      <div className="spread">
+        <b>
+          {isToday ? (zh ? "今天" : "Today") : zh ? `第 ${dayIndex + 1} 天` : `Day ${dayIndex + 1}`} · {formatDate(date, state.lang)}
+        </b>
+        <span className="chip">
+          {done}/{activities.length} {zh ? "已打卡" : "checked in"}
+        </span>
+      </div>
+      {!isToday && (
+        <p className="tiny muted">
+          {zh ? "还没到这一天。这里预览当天到了现场会看到什么。" : "This day hasn't come yet. This is a preview of what you'll see on the day."}
+        </p>
+      )}
+      {now && stop(zh ? "现在" : "Now", now, !next)}
+      {next && stop(zh ? "下一站" : "Next", next, true)}
+      {!now && !next && <p className="small">{zh ? "这一天的安排都完成了。" : "Everything on this day is done."}</p>}
+      {then && (
+        <p className="small muted">
+          {zh ? "之后" : "Then"} {formatTime(then.start)} · {then.title}
+        </p>
+      )}
+      {otherTickets.length > 0 && (
+        <div className="row wrap small">
+          <span className="muted">{zh ? "当天其他门票：" : "Other tickets today:"}</span>
+          {otherTickets.map((x) => (
+            <Link key={x.id} href={`/trips/${tripId}/tickets?open=${x.id}`} className="btn btn-small">
+              🎟 {x.name}
+              {x.time !== undefined ? ` · ${formatTime(x.time)}` : ""}
+            </Link>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
